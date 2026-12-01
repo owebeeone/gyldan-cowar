@@ -17,6 +17,8 @@ struct Inventory {
     bool unknown_streams = false;
 };
 
+enum class AllocationCoverage { complete, incomplete };
+
 struct Native {
     static Platform platform();
     static Node root(const fs::path &path);
@@ -46,6 +48,11 @@ struct Native {
     static void resize(const Node &file, ByteCount size);
     static Clone clone(const Node &src, ByteOffset from, const Node &dest, ByteOffset to,
                        ByteCount size);
+    static std::optional<ByteCount> whole_clone_granularity(const Node &directory);
+    static std::optional<Node> whole_clone(const Node &src, const Node &directory,
+                                           const std::string &name);
+    static AllocationCoverage allocation_coverage(const Node &file, ByteOffset from, ByteOffset to);
+    static bool punch_hole(const Node &file, ByteOffset from, ByteCount size);
     static std::string name(const fs::path &path);
     static fs::path decode(const std::string &name, Platform source);
     static void validate_name(const std::string &name, Platform source, bool stream);

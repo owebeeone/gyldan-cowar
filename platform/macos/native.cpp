@@ -1,5 +1,6 @@
 #include "../posix/common.h"
 #include <sys/acl.h>
+#include <sys/clonefile.h>
 #include <sys/mount.h>
 #include <sys/xattr.h>
 #include <stdio.h>
@@ -53,6 +54,244 @@ ByteCount Native::alignment(const Node &) {
 
 Clone Native::clone(const Node &, ByteOffset, const Node &, ByteOffset, ByteCount) {
     return Clone::copy;
+}
+
+namespace {
+bool clone_ineligible(int error) {
+    return error == ENOTSUP || error == EXDEV || error == EINVAL || error == EPERM ||
+           error == EACCES || error == ENOTTY;
+}
+
+std::optional<std::vector<std::string>> attribute_names(int fd) {
+    const auto size = flistxattr(fd, nullptr, 0, 0);
+    if (size < 0) {
+        if (clone_ineligible(errno)) {
+            return {};
+        }
+        sysfail("inspect clone attributes");
+    }
+    if (static_cast<std::uint64_t>(size) > NumberAccess::raw(max_field)) {
+        return {};
+    }
+    std::string names(static_cast<std::size_t>(size), '\0');
+    if (size && flistxattr(fd, names.data(), names.size(), 0) != size) {
+        sysfail("read clone attribute names");
+    }
+    std::vector<std::string> result;
+    for (std::size_t at = 0; at < names.size();) {
+        const auto end = names.find('\0', at);
+        require(end != names.npos && end != at, "invalid clone attribute inventory");
+        result.push_back(names.substr(at, end - at));
+        at = end + 1;
+    }
+    return result;
+}
+
+bool fresh_provenance(const Node &dir, int clone) {
+    constexpr auto provenance = "com.apple.provenance";
+    auto name = ".cowar-provenance-" + std::to_string(arc4random());
+    auto fresh = Native::create(dir, name, Kind::regular);
+    Native::remove(dir, name, Kind::regular);
+    auto read = [&](int fd) -> std::optional<Bytes> {
+        const auto size = fgetxattr(fd, provenance, nullptr, 0, 0, 0);
+        if (size < 0) {
+            if (errno == ENOATTR || clone_ineligible(errno)) {
+                return {};
+            }
+            sysfail("inspect clone provenance");
+        }
+        if (static_cast<std::uint64_t>(size) > NumberAccess::raw(max_field)) {
+            return {};
+        }
+        Bytes value(size);
+        if (fgetxattr(fd, provenance, value.data(), value.size(), 0, 0) != size) {
+            sysfail("read clone provenance");
+        }
+        return value;
+    };
+    const auto expected = read(fresh.state->fd);
+    return expected && read(clone) == expected;
+}
+
+bool neutral_attributes(const Node &dir, int fd) {
+    auto names = attribute_names(fd);
+    if (!names) {
+        return false;
+    }
+    std::vector<std::string> retained;
+    for (const auto &name : *names) {
+        // Removing decmpfs can change the data fork and its allocation.
+        if (name == "com.apple.decmpfs") {
+            return false;
+        }
+        if (name == "com.apple.provenance") {
+            // Keep the OS-applied label only if a newly created stage has
+            // the same label. An unrelated inherited label is ineligible.
+            if (!fresh_provenance(dir, fd)) {
+                return false;
+            }
+            retained.push_back(name);
+        } else if (fremovexattr(fd, name.c_str(), 0) < 0) {
+            if (clone_ineligible(errno)) {
+                return false;
+            }
+            sysfail("remove inherited clone attribute");
+        }
+    }
+    return attribute_names(fd) == std::optional(retained);
+}
+} // namespace
+
+std::optional<ByteCount> Native::whole_clone_granularity(const Node &dir) {
+    struct statfs volume{};
+    if (fstatfs(dir.state->fd, &volume) < 0) {
+        sysfail("identify clone target volume");
+    }
+    if (std::string_view(volume.f_fstypename) != "apfs") {
+        return {};
+    }
+    constexpr auto estimated_write_granule = ByteCount::bytes(16 * 1024);
+    return std::max(estimated_write_granule, ByteCount::bytes(volume.f_bsize));
+}
+
+std::optional<Node> Native::whole_clone(const Node &src, const Node &dir, const std::string &name) {
+    require(component(name) && dir.kind == Kind::directory, "invalid whole-file clone target");
+    auto source = status(src);
+    auto target = status(dir);
+    if (src.kind != Kind::regular || source.st_dev != target.st_dev || source.st_flags != 0 ||
+        target.st_uid != geteuid() || (target.st_mode & (S_IRWXG | S_IRWXO)) ||
+        !whole_clone_granularity(dir)) {
+        return {};
+    }
+    // A nonempty effective ACL is outside the qualified private directory case.
+    std::unique_ptr<void, decltype(&acl_free)> acl(acl_get_fd_np(dir.state->fd, ACL_TYPE_EXTENDED),
+                                                   acl_free);
+    if (acl) {
+        acl_entry_t entry{};
+        if (acl_get_entry(static_cast<acl_t>(acl.get()), ACL_FIRST_ENTRY, &entry) == 0) {
+            return {};
+        }
+    } else if (errno != ENOENT) {
+        if (clone_ineligible(errno)) {
+            return {};
+        }
+        sysfail("inspect private clone directory ACL");
+    }
+    constexpr auto flags = CLONE_NOOWNERCOPY | CLONE_NOFOLLOW;
+    if (fclonefileat(src.state->fd, dir.state->fd, name.c_str(), flags) < 0) {
+        if (clone_ineligible(errno)) {
+            return {};
+        }
+        sysfail("clone whole file");
+    }
+    auto prepare = [&]() -> std::optional<Node> {
+        struct stat st{};
+        if (fstatat(dir.state->fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) < 0) {
+            sysfail("identify private clone");
+        }
+        require(S_ISREG(st.st_mode) && st.st_uid == geteuid() && st.st_nlink == 1 &&
+                    identity(st) != src.identity,
+                "unsafe private clone identity");
+        // The receiving owner can clear user-settable flags. Privileged writers
+        // that can set system flags are within the private staging trust boundary.
+        if (st.st_flags) {
+            auto metadata = openat(dir.state->fd, name.c_str(), O_EVTONLY | O_NOFOLLOW | O_CLOEXEC);
+            if (metadata < 0) {
+                sysfail("open private clone metadata");
+            }
+            auto held = open_node(dir.state, name, metadata, st);
+            const auto compression = st.st_flags & UF_COMPRESSED;
+            if (fchflags(held.state->fd, compression) < 0) {
+                sysfail("clear private clone flags");
+            }
+            if (compression) {
+                return {};
+            }
+        }
+        constexpr mode_t private_mode = S_IRUSR | S_IWUSR;
+        if (fchmodat(dir.state->fd, name.c_str(), private_mode, AT_SYMLINK_NOFOLLOW) < 0) {
+            if (clone_ineligible(errno)) {
+                return {};
+            }
+            sysfail("normalize private clone access");
+        }
+        int fd = openat(dir.state->fd, name.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+        if (fd < 0) {
+            if (clone_ineligible(errno)) {
+                return {};
+            }
+            sysfail("open prepared private clone");
+        }
+        auto file = open_node(dir.state, name, fd, st);
+        const auto access = status(file);
+        require((access.st_mode & ALLPERMS) == private_mode && access.st_flags == 0,
+                "prepared clone access differs from private staging");
+        if (!neutral_attributes(dir, fd)) {
+            return {};
+        }
+        return file;
+    };
+    std::optional<Node> result;
+    try {
+        result = prepare();
+    } catch (const std::exception &failure) {
+        // A partially prepared clone may no longer be openable as a normal
+        // input. Remove its private entry directly before unwinding.
+        try {
+            remove(dir, name, Kind::regular);
+        } catch (const std::exception &cleanup) {
+            throw std::runtime_error(std::string(failure.what()) +
+                                     ". Private clone cleanup failed. " + cleanup.what());
+        }
+        throw;
+    }
+    if (!result) {
+        remove(dir, name, Kind::regular);
+    }
+    return result;
+}
+
+AllocationCoverage Native::allocation_coverage(const Node &file, ByteOffset from, ByteOffset to) {
+    // F_LOG2PHYS_EXT reports the physically allocated run, including sub-page gaps.
+    // SEEK_HOLE alone can treat the whole file as data when holes cannot be reported.
+    constexpr std::size_t max_extents = 4096;
+    for (std::size_t extents = 0; from < to && extents < max_extents; ++extents) {
+        const auto remaining = distance(from, to);
+        struct log2phys location{};
+        location.l2p_devoffset = file_offset(from);
+        location.l2p_contigbytes = file_offset(ByteOffset::zero() + remaining);
+        if (fcntl(file.state->fd, F_LOG2PHYS_EXT, &location) < 0) {
+            if (clone_ineligible(errno) || errno == ERANGE || errno == ENXIO) {
+                return AllocationCoverage::incomplete;
+            }
+            sysfail("map allocated clone bytes");
+        }
+        if (location.l2p_devoffset < 0 || location.l2p_contigbytes <= 0) {
+            return AllocationCoverage::incomplete;
+        }
+        from = from + std::min(remaining, ByteCount::bytes(location.l2p_contigbytes));
+    }
+    return from == to ? AllocationCoverage::complete : AllocationCoverage::incomplete;
+}
+
+bool Native::punch_hole(const Node &file, ByteOffset from, ByteCount size) {
+    fpunchhole_t hole{};
+    hole.fp_offset = file_offset(from);
+    hole.fp_length = file_offset(ByteOffset::zero() + size);
+    if (fcntl(file.state->fd, F_PUNCHHOLE, &hole) == 0) {
+        const auto data = lseek(file.state->fd, hole.fp_offset, SEEK_DATA);
+        if (data < 0 && errno != ENXIO) {
+            if (clone_ineligible(errno)) {
+                return false;
+            }
+            sysfail("check cleared APFS range");
+        }
+        return data < 0 || data >= file_offset(from + size);
+    }
+    if (clone_ineligible(errno)) {
+        return false;
+    }
+    sysfail("clear inherited data for sparse restore");
 }
 
 void Native::publish(const Node &dir, const std::string &temp, const Node &dest,

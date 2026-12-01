@@ -128,3 +128,105 @@ TEST(Wire, GoldenEmptyTree) {
     bytes.push_back(1);
     EXPECT_THROW(c::wire::decode(bytes, c::min_page, start, start), std::runtime_error);
 }
+
+TEST(ApfsPlan, DirectedCostsSelectChainDespitePreferredEdgeCycle) {
+    using Edge = c::detail::BranchEdge;
+    auto bytes = c::ByteCount::bytes;
+    const std::vector<Edge> edges{{0, 1, bytes(5)}, {0, 2, bytes(10)}, {0, 3, bytes(16)},
+                                  {1, 2, bytes(6)}, {2, 1, bytes(6)},  {2, 3, bytes(4)},
+                                  {3, 2, bytes(4)}, {1, 3, bytes(12)}};
+    auto incoming = c::detail::branch_edges(4, 0, edges);
+    EXPECT_EQ(edges[incoming[1]].from, 0u);
+    EXPECT_EQ(edges[incoming[2]].from, 1u);
+    EXPECT_EQ(edges[incoming[3]].from, 2u);
+}
+
+struct FakeWholeClone : c::Native {
+    inline static std::string last_clone;
+    inline static bool lose_allocation = false, fail = false;
+
+    static std::optional<c::ByteCount> whole_clone_granularity(const c::Node &) {
+        return c::ByteCount::kibibytes(16);
+    }
+
+    static c::ByteCount alignment(const c::Node &) {
+        return c::min_page;
+    }
+
+    static c::AllocationCoverage allocation_coverage(const c::Node &file, c::ByteOffset,
+                                                     c::ByteOffset) {
+        return lose_allocation && file.identity == last_clone ? c::AllocationCoverage::incomplete
+                                                              : c::AllocationCoverage::complete;
+    }
+
+    static std::optional<c::Node> whole_clone(const c::Node &source, const c::Node &parent,
+                                              const std::string &name) {
+        if (fail) {
+            throw std::runtime_error("injected clone I/O error");
+        }
+        auto out = Native::create(parent, name, c::Kind::regular);
+        const auto start = c::ByteOffset::zero();
+        Native::write(out, start, Native::read(source, start, Native::length(source)));
+        last_clone = out.identity;
+        return out;
+    }
+};
+
+TEST(ApfsPlacement, ChecksPrivateAllocationBeforeEditingInBothDirections) {
+    using IO = FakeWholeClone;
+    Temp t;
+    auto tree = t.path / "tree";
+    c::fs::create_directory(tree);
+    std::string expected;
+    for (char page = 1; page <= 32; ++page) {
+        expected.append(4096, page);
+    }
+    std::ofstream(tree / "input", std::ios::binary) << expected;
+    auto parent = IO::root(t.path);
+    auto root = IO::root(tree);
+    auto create = [&](const std::string &name, bool lose_allocation) {
+        IO::last_clone.clear();
+        IO::lose_allocation = lose_allocation;
+        c::Stats stats;
+        c::Options options;
+        options.apfs_seed = true;
+        c::staged<IO>(parent, name, [&](const c::Node &stage) {
+            auto file = IO::create(stage, "result", c::Kind::regular);
+            auto tails = IO::create(stage, "tails", c::Kind::regular);
+            {
+                c::Writer<IO> writer(std::move(file), tails, c::min_page, stats, options, stage);
+                writer.run(root);
+            }
+            tails.state.reset();
+            IO::remove(stage, "tails", c::Kind::regular);
+        });
+        EXPECT_FALSE(IO::last_clone.empty());
+        return stats;
+    };
+    EXPECT_FALSE(create("seeded", false).seeded.is_zero());
+    EXPECT_TRUE(create("ordinary", true).seeded.is_zero());
+    auto reader = c::Reader<IO>::open(IO::child(parent, "seeded"));
+    ASSERT_TRUE(c::detail::clone_back_shape(
+        reader, c::detail::unnamed_stream(reader.manifest.objects.back())));
+    for (auto lose_allocation : {false, true}) {
+        IO::last_clone.clear();
+        IO::lose_allocation = lose_allocation;
+        auto name = lose_allocation ? "fallback" : "clone-back";
+        c::Stats stats;
+        std::vector<std::string> losses;
+        c::restore(reader, parent, name, {}, stats, losses);
+        EXPECT_FALSE(IO::last_clone.empty());
+        EXPECT_EQ(lose_allocation, stats.clone_back.is_zero());
+        std::ifstream in(t.path / name / "input", std::ios::binary);
+        EXPECT_EQ(expected, (std::string{std::istreambuf_iterator<char>(in), {}}));
+    }
+    IO::fail = true;
+    c::Stats stats;
+    std::vector<std::string> losses;
+    EXPECT_THROW(c::restore(reader, parent, "io-error", {}, stats, losses), std::runtime_error);
+    EXPECT_FALSE(c::fs::exists(t.path / "io-error"));
+    EXPECT_FALSE(std::ranges::any_of(IO::names(parent),
+                                     [](const auto &name) { return name.starts_with(".cowar-"); }));
+    IO::fail = false;
+    IO::lose_allocation = false;
+}

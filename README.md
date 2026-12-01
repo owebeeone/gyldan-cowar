@@ -41,6 +41,7 @@ For repository tests, install Python 3 and GoogleTest or enable the pinned test 
 | `-C`, `--directory` | Choose the base directory for the tree operand. |
 | `-v`, `--verbose` | Include details and successful clone versus copied payload byte counts. |
 | `--page-size N` | Creation only. A power of two from 4 KiB through 1 MiB. Accepts bytes or a K/KiB suffix. Default is 4 KiB or a larger suitable queried alignment. |
+| `--apfs-seed` | Creation only. Try seeding from an eligible dense file on the output APFS volume. Default creation uses ordinary placement. |
 | `--exclude PATTERN` | Repeat on creation. Match a leaf when the pattern contains no slash, otherwise match the whole root-relative path. Bytewise `*`, `?`, bracket ranges and negation are supported. A match prunes that entry and its descendants. Quote patterns to prevent shell expansion. |
 | `--exact` | On capture require a complete metadata inventory. On restore require represented metadata to match before publication. |
 | `--allow-native-streams` | Permit same-platform replay of captured Windows data streams or Apple resource forks. |
@@ -59,7 +60,25 @@ Short switches may be grouped. An argument-taking switch consumes the rest of it
 
 ## Files, metadata and live capture
 
-COWAR records independent objects separately and restores multiple in-tree hard-link names to the same regular-file object. Logical page equality is proved by byte comparison even on a hash collision. All-zero pages and tails become gaps. Final stream lengths preserve trailing holes and entirely sparse files. Allocated zeros can therefore restore as holes. Uncompressed aligned payload ranges can share storage on ReFS, reflink-enabled XFS and Btrfs. Incompatible ranges and APFS use byte copies. Hashing, comparison and readback still access payload bytes. The counters describe placement of payload and exclude metadata I/O, tail-spool traffic, scans and flushes.
+COWAR records independent objects separately and restores multiple in-tree hard-link names to the same regular-file object. Logical page equality is proved by byte comparison even on a hash collision. All-zero pages and tails become gaps. Final stream lengths preserve trailing holes and entirely sparse files. Allocated zeros can therefore restore as holes. Uncompressed aligned payload ranges can share storage on ReFS, reflink-enabled XFS and Btrfs. APFS uses whole-file cloning for eligible operations and byte copies for ordinary placement. Hashing, comparison and readback still access payload bytes. The counters describe logical placement and exclude metadata I/O, tail-spool traffic, scans and flushes. Allocation groups touched by later writes can unshare independently of these counters.
+
+### APFS whole-file cloning
+
+To favor local creation, use `cowar -cvf bundle.cowar --apfs-seed tree`.
+COWAR can whole-file clone one same-volume regular file with reliable
+allocation coverage, distinct nonzero full pages and a page-aligned EOF.
+It writes the normal header and relocates the saved prefix. Ordinary
+creation handles ineligible inputs, unsupported clones and other volumes.
+The resulting archive is a standard COWAR 1.0 file. A byte copy carries
+everything needed for verification and extraction after source deletion.
+
+On APFS, extraction can infer a clone-back candidate from the verified
+archive map. It can also select similar files from the archive as clone
+parents, building a verified file before cloning and patching its
+children. A child can in turn serve as a parent. Planning is bounded and
+ordinary extraction handles unsuitable files or unsupported operations.
+Verbose output reports `seeded_bytes`, `clone_back_bytes` and
+`peer_cloned_bytes` on macOS. These counts describe logical placement.
 
 | Family | Capture and extraction |
 | --- | --- |

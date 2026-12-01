@@ -14,6 +14,10 @@ target_link_libraries(cowar_tests PRIVATE gyldan_cowar_native GTest::gtest_main)
 gtest_discover_tests(cowar_tests)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_test(NAME cowar.cli COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/roundtrip.py $<TARGET_FILE:cowar>)
+if(APPLE)
+    add_test(NAME cowar.apfs COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/apfs_roundtrip.py $<TARGET_FILE:cowar>)
+    set_tests_properties(cowar.apfs PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 if(PROJECT_IS_TOP_LEVEL)
     add_test(NAME cowar.install_consumer COMMAND ${CMAKE_COMMAND}
         "-Dproject_build=${PROJECT_BINARY_DIR}" "-Dfixture=${CMAKE_CURRENT_SOURCE_DIR}/consumer"

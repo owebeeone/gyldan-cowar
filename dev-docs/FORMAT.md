@@ -48,7 +48,9 @@ The manifest is limited to 64 MiB, individual fields to 8 MiB, vector counts and
 
 Creation hashes a page, compares the actual candidate bytes, and assigns a new unit only on inequality. The public digest belongs to the unit. The candidate bucket can be replaced in tests without weakening integrity checks. New contiguous compatible runs, up to 4 MiB, are submitted directly between source and archive handles. Equal offset residues permit a copy prefix, cloneable interior and copy suffix even when P differs from device alignment. An unsupported operation, incompatible range or cross-volume pair uses exact observed bytes. Unexpected I/O errors fail. The writer reads the placed bytes back. Packed unique tails are temporarily spooled until the full-page region closes. Restore performs the analogous guarded clone or copy after verifying each referenced unit. The final lengths preserve sparse suffixes regardless of target allocation.
 
-Linux uses FICLONERANGE with explicit positive lengths that stay inside EOF. Windows uses FSCTL_DUPLICATE_EXTENTS_TO_FILE with queried cluster geometry, prior destination sizing and sparse-file handling. APFS provides a public whole-file clone interface. This adapter copies unique archive ranges and restored data on APFS. Ordinary byte transfer remains portable. Copy-on-write divergence, filesystem metadata, partial pages, archive metadata and allocation granularity affect actual disk consumption.
+Linux uses FICLONERANGE with explicit positive lengths that stay inside EOF. Windows uses FSCTL_DUPLICATE_EXTENTS_TO_FILE with queried cluster geometry, prior destination sizing and sparse-file handling. The APFS range adapter copies data. Eligible whole-file cloning on APFS uses the same units and offsets defined above. [APFS CLI behavior](../README.md#apfs-whole-file-cloning)
+
+Ordinary byte transfer remains portable. Copy-on-write divergence, filesystem metadata, partial pages, archive metadata and allocation granularity affect actual disk consumption.
 
 ## Golden empty directory
 

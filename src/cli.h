@@ -15,12 +15,13 @@ struct Command {
 };
 
 inline void usage(std::ostream &out) {
-    out << "cowar -c [-v] -f ARCHIVE [-C DIR] [--page-size 4K|64K] [--exclude PATTERN] [TREE]\n"
+    out << "cowar -c [-v] -f ARCHIVE [-C DIR] [--page-size 4K|64K] [--exclude PATTERN] [--apfs-seed] [TREE]\n"
            "cowar -t[v] -f ARCHIVE\ncowar --verify -f ARCHIVE\n"
            "cowar -x[v] -f ARCHIVE [-C PARENT] NEW-DIRECTORY\n"
            "Create captures one tree (default .). Extract installs a new directory without overwriting.\n"
            "Options: --create --list --extract --file --directory --verbose --exact --allow-native-streams\n"
            "Extraction: --max-output-bytes N bounds total stream lengths including holes.\n"
+           "Creation: --apfs-seed tries an eligible dense same-volume seed, with ordinary fallback.\n"
            "Partial capture/restore: --omit-streams; create: --omit-reparse; extract: --trusted-links.\n"
            "Archives must be named, seekable files. Exit 0 complete, 2 error, 3 completed with fidelity limits.\n";
 }
@@ -104,6 +105,8 @@ template <class IO> Command parse(const std::vector<fs::path> &args) {
                 budget_set = true;
             } else if (key == "--exclude") {
                 cmd.options.excludes.push_back(IO::name(value(rest)));
+            } else if (key == "--apfs-seed") {
+                cmd.options.apfs_seed = true;
             } else if (key == "--omit-streams") {
                 cmd.options.omit_streams = true;
             } else if (key == "--omit-reparse") {
@@ -149,7 +152,8 @@ template <class IO> Command parse(const std::vector<fs::path> &args) {
     }
     require(cmd.mode != Mode::unset && !cmd.archive.empty() && cmd.archive.filename() != "-",
             "select an operation and a named archive file (- is unsupported)");
-    require(cmd.mode == Mode::create || (!cmd.options.page && cmd.options.excludes.empty()),
+    require(cmd.mode == Mode::create ||
+                (!cmd.options.page && cmd.options.excludes.empty() && !cmd.options.apfs_seed),
             "creation-only option");
     require(!budget_set || cmd.mode == Mode::extract, "output budget is extraction-only");
     require((cmd.mode == Mode::create || cmd.mode == Mode::extract) ||
@@ -198,8 +202,9 @@ template <class IO, class Traits = StandardTraits> int run(const Command &cmd) {
                     std::has_single_bit(NumberAccess::raw(alignment)) && alignment <= max_page
                         ? std::max(min_page, alignment)
                         : min_page;
-                Writer<IO, Traits> writer(output, spool, cmd.options.page.value_or(automatic),
-                                          stats, cmd.options, wrapper);
+                Writer<IO, Traits> writer(std::move(output), spool,
+                                          cmd.options.page.value_or(automatic), stats, cmd.options,
+                                          wrapper);
                 auto m = writer.run(root);
                 loss = std::move(m.losses);
                 for (auto &item : m.omissions) {
@@ -256,6 +261,11 @@ template <class IO, class Traits = StandardTraits> int run(const Command &cmd) {
     if (cmd.verbose && (cmd.mode == Mode::create || cmd.mode == Mode::extract)) {
         std::cerr << "cloned_bytes=" << NumberAccess::raw(stats.cloned)
                   << " copied_payload_bytes=" << NumberAccess::raw(stats.copied) << "\n";
+        if (IO::platform() == Platform::apple_fs) {
+            std::cerr << "seeded_bytes=" << NumberAccess::raw(stats.seeded)
+                      << " clone_back_bytes=" << NumberAccess::raw(stats.clone_back)
+                      << " peer_cloned_bytes=" << NumberAccess::raw(stats.peer_cloned) << "\n";
+        }
     }
     if (IO::platform() == Platform::windows_fs &&
         (cmd.mode == Mode::create || cmd.mode == Mode::extract)) {

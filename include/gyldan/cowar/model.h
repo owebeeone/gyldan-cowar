@@ -102,6 +102,8 @@ struct Manifest {
 
 struct Stats {
     ByteCount cloned = ByteCount::zero(), copied = ByteCount::zero();
+    ByteCount seeded = ByteCount::zero(), clone_back = ByteCount::zero(),
+              peer_cloned = ByteCount::zero();
 };
 
 inline bool component(std::string_view n) {
