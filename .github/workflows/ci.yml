@@ -1,0 +1,41 @@
+name: COWAR C++
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, cxx: g++-14, packages: g++-14}
+          - {os: ubuntu-24.04, cxx: clang++-18, packages: "clang-18 libclang-rt-18-dev", sanitize: true}
+          - {os: ubuntu-24.04-arm, cxx: g++-14, packages: g++-14}
+          - {os: macos-15}
+          - {os: windows-2025}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out the qualified Gyldan Base revision
+        uses: actions/checkout@v4
+        with:
+          repository: owebeeone/gyldan-base
+          ref: ebfb55018c3ab86eca6f4e0727b8cd3451bd2ccf
+          path: build/dependencies/gyldan-base
+          token: ${{ secrets.GYLDAN_DEPENDENCY_READ_TOKEN || github.token }}
+      - name: Install Linux compiler
+        if: matrix.packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ${{ matrix.packages }}
+      - name: Configure, build and test
+        shell: bash
+        env:
+          CXX: ${{ matrix.cxx }}
+          SANITIZE: ${{ matrix.sanitize }}
+        run: |
+          modes=(debug release)
+          if [[ "$SANITIZE" == "true" ]]; then modes+=(sanitize); fi
+          for mode in "${modes[@]}"; do
+            cmake --preset "$mode" "-DGYLDAN_DEPENDENCY_ROOT=$PWD/build/dependencies"
+            cmake --build --preset "$mode" --parallel 2
+            ctest --preset "$mode"
+          done

@@ -19,7 +19,8 @@ if(PROJECT_IS_TOP_LEVEL)
         "-Dproject_build=${PROJECT_BINARY_DIR}" "-Dfixture=${CMAKE_CURRENT_SOURCE_DIR}/consumer"
         "-Dwork=${CMAKE_CURRENT_BINARY_DIR}/installed-$<CONFIG>" "-Dconfig=$<CONFIG>"
         "-Dgenerator=${CMAKE_GENERATOR}" "-Darchitecture=${CMAKE_GENERATOR_PLATFORM}"
-        "-Dtoolset=${CMAKE_GENERATOR_TOOLSET}" "-Dcompiler=${CMAKE_CXX_COMPILER}"
+        "-Dcowar_source=${PROJECT_SOURCE_DIR}" "-Dcxx_flags=${CMAKE_CXX_FLAGS}"
+        "-Dlinker_flags=${CMAKE_EXE_LINKER_FLAGS}" "-Dtoolset=${CMAKE_GENERATOR_TOOLSET}" "-Dcompiler=${CMAKE_CXX_COMPILER}"
         "-Dosx_arch=${CMAKE_OSX_ARCHITECTURES}" "-Dbase_config=${gyldan-base_DIR}"
         -P ${CMAKE_CURRENT_SOURCE_DIR}/install_consumer.cmake)
 endif()
