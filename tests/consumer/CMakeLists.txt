@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.25)
+project(cowar_install_consumer LANGUAGES CXX)
+find_package(gyldan-cowar CONFIG REQUIRED)
+add_executable(consumer main.cpp)
+target_link_libraries(consumer PRIVATE gyldan::cowar_native)
+enable_testing()
+add_test(NAME consume COMMAND consumer)
+add_test(NAME installed_help COMMAND gyldan::cowar_cli --help)

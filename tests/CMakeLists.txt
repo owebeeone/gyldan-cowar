@@ -14,3 +14,12 @@ target_link_libraries(cowar_tests PRIVATE gyldan_cowar_native GTest::gtest_main)
 gtest_discover_tests(cowar_tests)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_test(NAME cowar.cli COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/roundtrip.py $<TARGET_FILE:cowar>)
+if(PROJECT_IS_TOP_LEVEL)
+    add_test(NAME cowar.install_consumer COMMAND ${CMAKE_COMMAND}
+        "-Dproject_build=${PROJECT_BINARY_DIR}" "-Dfixture=${CMAKE_CURRENT_SOURCE_DIR}/consumer"
+        "-Dwork=${CMAKE_CURRENT_BINARY_DIR}/installed-$<CONFIG>" "-Dconfig=$<CONFIG>"
+        "-Dgenerator=${CMAKE_GENERATOR}" "-Darchitecture=${CMAKE_GENERATOR_PLATFORM}"
+        "-Dtoolset=${CMAKE_GENERATOR_TOOLSET}" "-Dcompiler=${CMAKE_CXX_COMPILER}"
+        "-Dosx_arch=${CMAKE_OSX_ARCHITECTURES}" "-Dbase_config=${gyldan-base_DIR}"
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/install_consumer.cmake)
+endif()
