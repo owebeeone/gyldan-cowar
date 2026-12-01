@@ -1,5 +1,5 @@
 #pragma once
-#include "gyldan/cowar/native.h"
+#include "gyldan/cowar/gyldan_lock.h"
 #include "gyldan/cowar/wire.h"
 #include <functional>
 #include <random>
@@ -299,7 +299,8 @@ template <class IO, class Traits = StandardTraits> class Writer {
         require(IO::length(src) == length, "stream length changed during capture");
     }
 
-    ObjectId visit(const Node &n, const std::string &path, std::size_t depth) {
+    ObjectId visit(const Node &n, const std::string &path, std::size_t depth,
+                   CaptureLocks<IO> &locks) {
         require(depth <= max_depth && path.size() <= max_path, "input path limit exceeded");
         require(n.identity != wrapper_.identity, "archive staging intersects source tree");
         require(n.kind != Kind::unsupported, "unsupported source entry: " + display(path));
@@ -351,6 +352,9 @@ template <class IO, class Traits = StandardTraits> class Writer {
         if (n.kind == Kind::directory) {
             require(directories_.insert(n.identity).second, "aliased or cyclic directory");
             auto children = IO::names(n);
+            auto members = locks.discover(n, children, [&](const std::string &name) {
+                return !excluded(opt_, path.empty() ? name : path + "/" + name, name);
+            });
             for (auto &name : children) {
                 auto rel = path.empty() ? name : path + "/" + name;
                 if (excluded(opt_, rel, name)) {
@@ -366,7 +370,9 @@ template <class IO, class Traits = StandardTraits> class Writer {
                 require(m_.entries.size() < max_records, "too many entries");
                 auto entry = m_.entries.size();
                 m_.entries.push_back({id, {}, name});
-                auto child_id = visit(child, rel, depth + 1);
+                locks.check(members, name, child);
+                auto child_id = visit(child, rel, depth + 1, locks);
+                locks.check(members, name, child);
                 m_.entries[entry].object = child_id;
                 require(IO::child(n, name).identity == child.identity, "source entry replaced");
             }
@@ -415,7 +421,8 @@ template <class IO, class Traits = StandardTraits> class Writer {
         auto h = wire::header(page_, payload_base);
         IO::resize(file_, payload_base);
         IO::write(file_, ByteOffset::zero(), h);
-        visit(root, "", 1);
+        CaptureLocks<IO> locks;
+        visit(root, "", 1, locks);
         auto tail_start = next_;
         for (auto &u : m_.units) {
             if (u.size != page_) {
@@ -434,6 +441,7 @@ template <class IO, class Traits = StandardTraits> class Writer {
         IO::write(file_, start + size, f);
         Reader<IO>::open(file_).verify();
         IO::sync(file_);
+        locks.verify();
         return std::move(m_);
     }
 };

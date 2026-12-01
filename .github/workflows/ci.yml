@@ -22,7 +22,8 @@ jobs:
           repository: owebeeone/gyldan-base
           ref: ebfb55018c3ab86eca6f4e0727b8cd3451bd2ccf
           path: build/dependencies/gyldan-base
-          token: ${{ secrets.GYLDAN_DEPENDENCY_READ_TOKEN || github.token }}
+          ssh-key: ${{ secrets.GYLDAN_BASE_READ_KEY }}
+          persist-credentials: false
       - name: Install Linux compiler
         if: matrix.packages
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ${{ matrix.packages }}

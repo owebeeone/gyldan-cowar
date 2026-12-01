@@ -22,6 +22,31 @@ Node Native::child(const Node &dir, const std::string &name) {
     return open_node(dir.state, name, fd, st);
 }
 
+Node Native::lock_writer(const Node &dir, const std::string &name) {
+    auto pinned = child(dir, name);
+    auto st = status(pinned);
+    require(pinned.kind == Kind::regular && st.st_nlink == 1, "unsafe Gyldan writer lock");
+    int fd = openat(dir.state->fd, name.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        sysfail("open existing Gyldan writer lock");
+    }
+    auto lease = open_node(dir.state, name, fd, st);
+    // OFD locks conflict with Gyldan's F_SETLK writer. Closing another archive
+    // input descriptor for the same inode cannot accidentally drop this lease.
+    struct flock range{};
+    range.l_type = F_WRLCK;
+    range.l_whence = SEEK_SET;
+    range.l_len = 1;
+    int result;
+    do {
+        result = fcntl(fd, F_OFD_SETLK, &range);
+    } while (result < 0 && errno == EINTR);
+    if (result < 0) {
+        sysfail("acquire Gyldan unit writer lock");
+    }
+    return lease;
+}
+
 Node Native::root(const fs::path &path) {
     auto requested = fs::absolute(path).lexically_normal();
     auto abs = requested == requested.root_path()

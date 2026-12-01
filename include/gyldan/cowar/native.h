@@ -21,6 +21,7 @@ struct Native {
     static Platform platform();
     static Node root(const fs::path &path);
     static Node child(const Node &dir, const std::string &name);
+    static Node lock_writer(const Node &dir, const std::string &name);
     static std::vector<std::string> names(const Node &dir);
     static std::optional<std::string> reparse_tag(const Node &node);
     static std::pair<ByteOffset, ByteOffset> data_range(const Node &file, ByteOffset at,

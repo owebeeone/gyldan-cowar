@@ -329,6 +329,17 @@ Node Native::child(const Node &p, const std::string &n) {
     return opened(p.state->path / decode(n, platform()), p.state);
 }
 
+Node Native::lock_writer(const Node &dir, const std::string &name) {
+    auto lease = opened(dir.state->path / decode(name, platform()), dir.state, true);
+    require(lease.kind == Kind::regular && !multiple_links(lease), "unsafe Gyldan writer lock");
+    OVERLAPPED range{};
+    if (!LockFileEx(lease.state->handle.value, LOCKFILE_FAIL_IMMEDIATELY | LOCKFILE_EXCLUSIVE_LOCK,
+                    0, 1, 0, &range)) {
+        winfail("acquire Gyldan unit writer lock");
+    }
+    return lease;
+}
+
 std::vector<std::string> Native::names(const Node &p) {
     std::vector<std::string> names;
     alignas(FILE_ID_BOTH_DIR_INFO) std::array<std::byte, 64 * 1024> buffer{};

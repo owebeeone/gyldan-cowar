@@ -57,12 +57,14 @@ def main(exe, volume_directory):
         size = cluster_size(root)
         source_dir = root / "input"
         source_dir.mkdir()
-        source = source_dir / "data"
+        sources = [source_dir / "first", source_dir / "second"]
         data = b"".join(bytes([i]) * size for i in range(1, 33))
-        source.write_bytes(data)
+        half = len(data) // 2
+        for source, chunk in zip(sources, (data[:half], data[half:])):
+            source.write_bytes(chunk)
         archive = root / "copy.cowar"
         restored_dir = root / "restored"
-        restored = restored_dir / "data"
+        restored = [restored_dir / source.name for source in sources]
         for stats in (command(exe, "-cvf", archive, "--page-size", size, source_dir),
                       command(exe, "-xvf", archive, restored_dir)):
             assert f"cloned_bytes={len(data)} copied_payload_bytes=0" in stats, stats
@@ -70,18 +72,20 @@ def main(exe, volume_directory):
             payload_offset = struct.unpack_from(">I", f.read(32), 20)[0]
         assert payload_offset % size == 0
         payload = payload_offset // size
-        a, b, c = map(physical_clusters, (source, archive, restored))
-        for i in range(32):
-            assert a[i] == b[payload + i] == c[i]
-        overwrite(source, 0, b"z" * size)
-        assert restored.read_bytes() == data
-        overwrite(restored, size, b"q" * size)
-        assert source.read_bytes()[size:] == data[size:]
+        archive_clusters = physical_clusters(archive)
+        for part, (src, dst) in enumerate(zip(sources, restored)):
+            a, c = map(physical_clusters, (src, dst))
+            for i in range(16):
+                assert a[i] == archive_clusters[payload + part * 16 + i] == c[i]
+        overwrite(sources[0], 0, b"z" * size)
+        assert restored[0].read_bytes() == data[:half]
+        overwrite(restored[1], size, b"q" * size)
+        assert sources[1].read_bytes() == data[half:]
         with archive.open("rb") as f:
             f.seek(payload_offset)
             assert f.read(len(data)) == data
         command(exe, "--verify", "-f", archive)
-        print(f"Matched all 32 {size}-byte physical clusters across source, archive and restore.")
+        print(f"Matched all 32 {size}-byte physical clusters from two sources into one archive and back.")
         print("Divergent writes preserved the independently verified archive payload.")
 
 

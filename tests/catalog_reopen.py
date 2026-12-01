@@ -18,6 +18,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="cowar-catalog-") as directory:
         root = Path(directory).resolve()
         source = root / "source"
+        archive = root / "catalog.cowar"
         with Catalog(source).create("books") as database:
             identity = database.database_id()
             objects = ObjectHandle(database.get_handle("main"))
@@ -27,8 +28,13 @@ def main():
                 objects.define(Book)
             with objects.transaction():
                 record = instance_id(objects.create("Book", title="The Amber Spyglass"))
-        archive = root / "catalog.cowar"
+                busy = subprocess.run([exe, "-cf", str(archive), str(source)], capture_output=True)
+                assert busy.returncode == 2 and b"Gyldan unit writer lock" in busy.stderr, busy.stderr
+                assert not archive.exists()
         invoke(exe, "-cf", archive, source)
+        with Catalog(source).open(database_id=identity) as database:
+            with ObjectHandle(database.get_handle("main")).transaction():
+                pass
         moved = root / "transport.cowar"
         shutil.copyfile(archive, moved)
         archive.unlink()
