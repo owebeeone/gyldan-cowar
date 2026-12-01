@@ -37,6 +37,12 @@ original EOF. The following checks define eligibility for the initial path.
   reports the whole file as data when it lacks hole support, or an aggregate
   block count alone, is insufficient. If the adapter cannot establish
   reliable coverage for the file and volume, use ordinary capture.
+  A source allocation scan is preliminary unless a trusted stability
+  guarantee protects allocation through the clone. Otherwise qualify the
+  provider's hole-preserving clone behavior and query allocation on the
+  pinned, untouched private clone over `[0,E)` before changing its data.
+  This check binds eligibility to the state actually captured, including
+  a hole introduced between the source scan and the clone.
   [Apple lseek(2)](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/lseek.2)
 - Read every page, including the prefix, and reject all-zero pages even when
   they are allocated. Require every seed page to have different contents.
@@ -67,17 +73,54 @@ conservative estimate or ordinary capture when savings are unclear.
 The 16 KiB unsharing seen on Apple Silicon is a measurement to reproduce
 on target volumes. [APFS allocation observations](https://github.com/natbro/apfs-compact/blob/main/README.md#clone-granularity)
 
+## Prepare a private whole-file clone
+
+Use this staging rule for source seeding, archive clone-back and peer
+cloning. Before calling the clone operation, admit only inputs for which
+the adapter can enforce isolation from the moment of creation and can
+safely discard the cloned entry even if preparation fails partway.
+Use a new name in a verified private directory, descriptor-relative
+operations, owner-copy suppression and no source ACL copy request. Check
+source modes, flags and other inherited attributes against the adapter's
+safe-open and cleanup route. Reject the optimization if the clone might
+inherit an access grant that bypasses isolation or a restriction that
+the adapter cannot safely clear from the clone. For mutable inputs,
+an attribute preflight by itself is insufficient. The native route
+must enforce isolation and discard despite any possible inherited
+attributes, or have trustworthy evidence that the relevant source
+attributes stay stable through the clone. The ordinary copy route
+still uses the usual source-read and new-file staging rules.
+
+Pin and identify the clone using a safe metadata handle before relying
+on a writable data handle. Establish the normal private staging access,
+clear inherited mutation or removal restrictions, remove inherited
+native attributes that this stage would not otherwise carry, and clear
+and confirm absence of inherited named streams, including the Apple
+resource fork. Complete this preparation before overwriting, appending,
+truncating or reopening for data writes. For example, a clone of an
+owner-readable `0444` file may need a safe mode change before an
+`O_RDWR` reopen. Metadata preparation must preserve data allocation
+until any required density check on the private clone has run.
+[Apple clonefile(2)](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/clonefile.2)
+
+When expected incompatibility prevents safe preparation, use the
+ordinary path after verifying safe discard of any private clone.
+Unexpected I/O, failed cleanup or a loss of isolation is an error
+and prevents publication. A stage whose final permissions or streams
+have been replayed cannot be a clone parent.
+
 ## Build a 1.0 archive around the clone
 
 1. Register the seed's full-page units in the canonical dictionary before
    placing any other data. Record each logical page's SHA-256 and compare
    equal-hash candidates using pinned observed bytes. Keep the first `B`
    bytes in a bounded buffer. Clone from the pinned descriptor into a
-   verified private staging directory with `fclonefileat`. Pin the cloned
-   file, check its length and compare the cloned bytes against the
-   observations before relying on them. Apply the existing source identity
-   and live-capture checks. The stable input can still be a member of a
-   tree captured under the ordinary live-observation contract.
+   verified private staging directory under the clone preparation rule.
+   Check the pinned clone's length, allocation and bytes against the
+   eligibility checks and capture observations before relying on it.
+   Apply the existing source identity and live-capture checks. The seed
+   can still be a member of a tree captured under the ordinary
+   live-observation contract.
 2. Reserve the archive's `[0,B)` for the ordinary 32-byte header and
    required zero padding. Map each seed logical page at offset `x` in
    `[B,E)` to the full unit at physical offset `x`. Map each seed prefix
@@ -91,12 +134,10 @@ on target volumes. [APFS allocation observations](https://github.com/natbro/apfs
    The full pages and tails cover `[B,M)` exactly, where `M` is the
    manifest start. A tail may end immediately at `M`. Other files keep
    the existing sparse map semantics. Their holes need no payload space.
-4. Normalize clone-inherited attributes to the same archive-file policy
-   as a freshly created stage. Suppress owner copying, withhold source
-   ACL grants, and remove unneeded native flags, extended attributes
-   and resource forks from the archive file itself. Captured source
-   metadata remains in the manifest. Refuse a source as a seed if
-   safe private staging or normalization cannot be established.
+4. Keep the archive file's own attributes and stream inventory under
+   the normal archive-file policy. Capture the source's selected
+   metadata and streams from the source under the ordinary manifest
+   rules.
 
 | Archive byte range | Contents |
 | --- | --- |
@@ -133,10 +174,12 @@ prove all of the following.
   digest and nonzero contents.
 - The archive and staging location support whole-file cloning on the
   same APFS volume. Require reliable allocation coverage of the inherited
-  `[B,E)` range and safe metadata normalization. The map describes
-  logical coverage. It cannot attest
-  to the original source's allocation, the archive's allocation after
-  a transfer, or how the archive was produced.
+  `[B,E)` range on the actual private clone before changing its data, or
+  on the pinned archive under a trusted stability guarantee that protects
+  allocation through the clone. Use the same qualified hole-preservation
+  rule as creation for the private probe. The map describes logical
+  coverage, while these checks establish current allocation. Neither
+  requires knowing how the archive was produced.
 
 An archive from any writer can match this shape. The checks prove exactly
 which bytes the clone inherits and which bytes it must replace. Two
@@ -145,16 +188,19 @@ Each remains an independent object after restore. Report eligibility as
 a derived observation. A valid archive or object that fails the shape or
 capability check uses normal restore.
 
-Clone the pinned archive into a new private staging file, truncate it
-to `E`, and write all `B` prefix bytes from the verified prefix units in
-order. Verify the entire restored unnamed stream against its map and
-exact EOF before relying on it as a parent or publishing. There are no
-unmapped ranges in this fast path to clear or punch. Restore named
-streams and final metadata under the ordinary policy after removing
-inherited archive attributes, and create in-tree hard-link names through
-the normal object-identity path. An integrity failure aborts. The
-ordinary sparse writer handles objects with holes and all other
-ineligible cases.
+Prepare the private clone of the pinned archive, including checking its
+required allocation and confirming absence of any inherited archive
+fork. Truncate it to `E` and write all `B` prefix bytes from the
+verified units in order. Verify the complete restored unnamed stream
+against its committed map and exact EOF before using it as a parent
+or publishing. Every page is mapped, so no data-fork range needs clearing
+or punching. At final replay, create only the current object's authorized
+streams and verify their inventory and bytes under the ordinary policy.
+If this object serves as a peer parent, defer named streams and final
+metadata until its last dependent clone. Create in-tree hard links
+through the normal object-identity path. An integrity failure aborts.
+The ordinary sparse writer handles files with holes and other ineligible
+cases.
 
 ## Clone similar files during extraction
 
@@ -177,24 +223,34 @@ avoided versus building the child from scratch. Charge once per touched
 granule, including writes, hole clearing and unsharing, and estimate clone
 setup, shrink/extend, tails and verification. Matching holes can avoid
 clearing but contribute zero shared payload bytes. Drop nonpositive edges.
-Use a deterministic maximum-savings spanning forest when the costs are
-symmetric. For asymmetric costs add a super-root with scratch-build edges,
-then choose a minimum-cost rooted directed branching using actual
-parent-to-child costs. A verified seed supplies another known root option.
+Use a deterministic maximum-savings spanning forest only when edge
+directions are interchangeable, the directed savings against each child's
+scratch cost are equal, and any vertex can be a scratch root at its
+baseline cost. Use the directed plan when including non-scratch root
+options or root constraints. Add a super-root with scratch-build edges
+and choose a minimum-cost rooted
+directed branching using actual parent-to-child costs. The super-root can
+also offer a verified seed's clone-back cost when it is available. If
+scratch A costs 5 and scratch B costs 10, a clone costing 6 in either
+direction only saves work for A → B. Build A before cloning B for a
+total cost of 11.
 These optimizers are exact only on the retained candidate graph and under
 the stated cost model. [Related work on file reference graphs](https://research.engineering.nyu.edu/~suel/papers/cluster.pdf)
 
 Build in parent-first order. A verified staged parent can have multiple
-children. Clone it to a new private path, set the correct length, overwrite
+children. Prepare each clone in private, set the correct length, overwrite
 changed data from verified canonical units, and clear missing ranges that
 inherited data. Preserve bytes outside a patch or deallocation range, and
 verify the finished child against its full logical map and hole policy
-before it becomes a parent. Keep potential parents data-stable and defer
-final metadata replay until their last dependent clone. Reuse private
-staging and the same no-replacement publication, metadata, limits and
-failure handling as ordinary extraction. Scratch restore is the route for
-missing capabilities, incompatible sources, unprofitable edges and plans
-that exceed a bounded work or handle budget.
+before it becomes a parent. Keep potential parents data-stable and free of
+named streams until their last dependent clone. Then replay each object's
+own authorized named streams and final metadata, and verify its stream
+inventory and bytes. Explicit omission leaves the omitted streams absent.
+If preparation cannot establish an empty inherited stream inventory, use
+scratch restore after safe discard. Reuse the existing no-replacement
+publication, metadata, limits and failure handling. Scratch restore also
+covers missing capabilities, incompatible sources, unprofitable edges and
+plans that exceed a bounded work or handle budget.
 
 ## Worked fixture
 
@@ -239,6 +295,12 @@ offsets in the resulting restored tree.
   across the prefix and body. Verify equal pages across different
   files reuse seed units and unequal pages with matching lookup hashes
   remain distinct.
+- In both directions, punch or inject a 4 KiB and a 16 KiB allocation-only
+  hole after the source probe and before cloning, inside an otherwise
+  nonzero page. Keep bytes, EOF and identity equal. The private clone
+  must decline fast handling before data edits and the dense control must
+  still qualify. Check correct ordinary output where normal capture
+  rules permit continuing.
 - Challenge inference with valid ordinary archives containing sparse
   maps, short mapped units, unrelated payload interleaved with the
   candidate, swapped or misplaced prefix units, and retained units at
@@ -253,10 +315,20 @@ offsets in the resulting restored tree.
   after writes to source, archive and output. Exercise busy Gyldan
   authority, clone-source substitution, inherited ACLs and named forks,
   unsupported and cross-volume clone, disk-full and injected I/O errors.
+- In creation and clone-back, exercise a `0444` input, an inherited
+  protective flag and an injected failure during clone preparation.
+  Require a safe normalized stage or ordinary fallback after discard,
+  without altering the source or a preexisting destination. Confirm that
+  actual I/O or cleanup faults surface as errors before publication.
 - For peer cloning, exercise multiple children from one parent,
   page shifts, a sparse child of a dense parent, asymmetric shrink/grow,
   and bounded graphs. Verify bytes, sparse output and ordinary fallback
   independently of the predicted savings.
+- Clone a peer parent with a manifest fork to a child with no fork and
+  another with a distinct authorized fork. Also clone back an archive
+  with a container fork absent from the manifest. Check exact resulting
+  stream inventories and bytes under authorized replay and explicit
+  omission, and check that the source archive remains intact.
 
 Treat the fixture as a wire-compatibility witness. APFS qualification
 measures the effect of whole-file cloning and establishes whether
