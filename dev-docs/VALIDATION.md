@@ -95,3 +95,31 @@ The Mac target logs are in the local GCI run `20261201-203440-6ux0bfmu`.
 The WSL targets used the same snapshot in `20261201-203517-uis1tg8v`.
 The native sharing evidence covers the tested APFS volumes and workload.
 Native Intel Mac and the Raspberry Pi are outside these APFS follow-up results.
+
+
+## Raspberry Pi range-clone verification for the APFS follow-up
+
+On `zt-rpi`, the Release build of COWAR revision `c74047b9a1f3cfa09adac913669f0ce56e9baf55`
+used GCC 14.2 and Gyldan Base `ebfb55018c3ab86eca6f4e0727b8cd3451bd2ccf`.
+All eight CTest cases passed with the CLI fixtures on reflink-enabled XFS and
+again with the CLI fixtures on Btrfs. The build directory was on the external
+XFS volume. The CLI tested 4 KiB and 64 KiB page sizes, archive verification
+and portable restore after removing the inputs.
+
+A separate 4 KiB page fixture on each filesystem used two distinct 1 MiB
+inputs, an independent duplicate, a sparse file with a three-byte tail, and
+an empty directory. On both mounts, Linux FIEMAP reported shared extents
+with matching physical offsets for all 512 unique payload blocks across the
+two sources, their archive payloads, and the restored copies. Reading the
+restored sparse file verified its bytes and confirmed its hole using
+`SEEK_HOLE` and `SEEK_DATA`. Writes to one source and one restored copy left
+their peers and the archive intact.
+
+| Route | Creation, cloned / copied bytes | Restoration, cloned / copied bytes |
+| --- | ---: | ---: |
+| Same filesystem, XFS or Btrfs with 4 KiB archive pages | 2,097,152 / 3 | 3,149,824 / 3 |
+| XFS source, Btrfs archive, XFS restore with 64 KiB archive pages | 0 / 65,540 | 0 / 131,076 |
+
+The cross-filesystem output matched the original bytes. The figures
+describe logical payload placement for these fixtures. Native clone-chain
+checks ran on the Mac as described above.
