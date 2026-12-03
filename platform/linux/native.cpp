@@ -7,7 +7,7 @@
 #include <sys/syscall.h>
 
 namespace gyldan::cowar {
-void PosixPlatform::check_private_parent(const Node &) {
+void PosixPlatform::check_private_parent(const Node &, bool) {
     // Requested mode 0700 masks inherited POSIX ACL grants at mkdirat.
 }
 

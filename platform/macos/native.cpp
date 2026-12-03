@@ -18,7 +18,7 @@ int PosixPlatform::open_regular(const Node &dir, const std::string &name, const 
     return openat(dir.state->fd, name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
 }
 
-void PosixPlatform::check_private_parent(const Node &dir) {
+void PosixPlatform::check_private_parent(const Node &dir, bool staging) {
     auto acl = acl_get_fd_np(dir.state->fd, ACL_TYPE_EXTENDED);
     if (!acl) {
         if (errno == ENOENT) {
@@ -40,6 +40,17 @@ void PosixPlatform::check_private_parent(const Node &dir) {
             auto files = acl_get_flag_np(flags, ACL_ENTRY_FILE_INHERIT);
             auto dirs = acl_get_flag_np(flags, ACL_ENTRY_DIRECTORY_INHERIT);
             require(files == 0 && dirs == 0, "staging parent has an inheritable allow ACL");
+            if (staging) {
+                acl_permset_t permissions{};
+                if (acl_get_permset(entry, &permissions) < 0) {
+                    sysfail("inspect staging parent permissions");
+                }
+                // An allow ACE for deleting children can override the sticky bit.
+                require(acl_get_perm_np(permissions, ACL_DELETE_CHILD) == 0 &&
+                            acl_get_perm_np(permissions, ACL_WRITE_SECURITY) == 0 &&
+                            acl_get_perm_np(permissions, ACL_CHANGE_OWNER) == 0,
+                        "destination ACL cannot protect private staging entries");
+            }
         }
     }
 }

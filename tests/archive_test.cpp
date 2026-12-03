@@ -54,6 +54,40 @@ TEST(Archive, UnequalCollisionPublishesAndRestoresBoth) {
     EXPECT_EQ(a + b + b + a, bytes);
 }
 
+TEST(Archive, StagingFailureCleansUpNestedEntries) {
+    Temp t;
+    c::fs::create_directory(t.path / "existing");
+    auto parent = c::Native::root(t.path);
+    auto fail = [](const c::Node &stage) {
+        auto nested = c::Native::create(stage, "nested", c::Kind::directory);
+        c::Native::create(nested, "file", c::Kind::regular);
+        throw std::runtime_error("injected staging failure");
+    };
+
+    EXPECT_THROW(c::staged<c::Native>(parent, "archive", fail), std::runtime_error);
+    EXPECT_EQ(c::Native::names(parent), (std::vector<std::string>{"existing"}));
+}
+
+#ifndef _WIN32
+TEST(Archive, SharedOutputParentRequiresStickyBit) {
+    Temp t;
+    using c::fs::perms;
+    auto parent = c::Native::root(t.path);
+    auto create_result = [](const c::Node &stage) {
+        c::Native::create(stage, "result", c::Kind::regular);
+    };
+    auto shared = perms::owner_all | perms::group_all;
+
+    c::fs::permissions(t.path, shared);
+    EXPECT_THROW(c::staged<c::Native>(parent, "archive", create_result), std::runtime_error);
+    EXPECT_TRUE(c::Native::names(parent).empty());
+
+    c::fs::permissions(t.path, shared | perms::sticky_bit);
+    EXPECT_NO_THROW(c::staged<c::Native>(parent, "archive", create_result));
+    EXPECT_EQ(c::Native::names(parent), (std::vector<std::string>{"archive"}));
+}
+#endif
+
 struct FakeRange {
     inline static c::Bytes source, dest;
     inline static std::vector<std::array<std::uint64_t, 3>> calls;

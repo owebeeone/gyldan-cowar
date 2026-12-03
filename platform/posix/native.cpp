@@ -171,14 +171,37 @@ Inventory Native::inventory(const Node &node) {
     return info;
 }
 
+namespace {
+Node create_directory(const Node &dir, const std::string &name, bool staging) {
+    PosixPlatform::check_private_parent(dir, staging);
+    if (mkdirat(dir.state->fd, name.c_str(), 0700) < 0) {
+        sysfail("create directory");
+    }
+    return Native::child(dir, name);
+}
+} // namespace
+
+Node Native::create_staging(const Node &dir, const std::string &name) {
+    require(component(name), "invalid output component");
+    // Both mkdirat and unlinkat operate on a name. The parent must protect
+    // owner entries from replacement for the lifetime of the operation.
+    auto parent = status(dir);
+    auto owner = geteuid();
+    require((parent.st_uid == owner || parent.st_uid == 0) &&
+                ((parent.st_mode & (S_IWGRP | S_IWOTH)) == 0 || (parent.st_mode & S_ISVTX) != 0),
+            "destination parent cannot protect private staging entries");
+    auto stage = create_directory(dir, name, true);
+    auto created = status(stage);
+    require(stage.kind == Kind::directory && created.st_uid == owner &&
+                (created.st_mode & (S_IRWXG | S_IRWXO)) == 0,
+            "destination cannot enforce private staging permissions");
+    return stage;
+}
+
 Node Native::create(const Node &dir, const std::string &name, Kind kind) {
     require(component(name), "invalid output component");
     if (kind == Kind::directory) {
-        PosixPlatform::check_private_parent(dir);
-        if (mkdirat(dir.state->fd, name.c_str(), 0700) < 0) {
-            sysfail("create directory");
-        }
-        return child(dir, name);
+        return create_directory(dir, name, false);
     }
     int fd = openat(dir.state->fd, name.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
                     0600);
@@ -196,6 +219,19 @@ Node Native::create(const Node &dir, const std::string &name, Kind kind) {
 void Native::remove(const Node &dir, const std::string &name, Kind kind) {
     if (unlinkat(dir.state->fd, name.c_str(), kind == Kind::directory ? AT_REMOVEDIR : 0) < 0) {
         sysfail("remove private staging entry");
+    }
+}
+
+void Native::remove_staging(const Node &stage) {
+    const auto &entry = *stage.state;
+    struct stat observed{};
+    if (fstatat(entry.parent->fd, entry.name.c_str(), &observed, AT_SYMLINK_NOFOLLOW) < 0) {
+        sysfail("inspect private staging entry");
+    }
+    require(S_ISDIR(observed.st_mode) && identity(observed) == stage.identity,
+            "private staging entry changed identity");
+    if (unlinkat(entry.parent->fd, entry.name.c_str(), AT_REMOVEDIR) < 0) {
+        sysfail("remove private staging directory");
     }
 }
 

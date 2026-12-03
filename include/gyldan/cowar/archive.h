@@ -96,16 +96,18 @@ template <class IO, class Function>
 void staged(const Node &dest, const std::string &name, Function fn) {
     IO::validate_name(name, IO::platform(), false);
     auto scratch = random_name();
-    auto wrapper = IO::create(dest, scratch, Kind::directory);
+    auto wrapper = IO::create_staging(dest, scratch);
     try {
         fn(wrapper);
         IO::sync(wrapper);
         IO::publish(wrapper, "result", dest, name);
     } catch (const std::exception &ex) {
         auto error = std::string(ex.what());
-        wrapper.state.reset();
         try {
-            erase_private<IO>(dest, scratch);
+            for (const auto &child : IO::names(wrapper)) {
+                erase_private<IO>(wrapper, child);
+            }
+            IO::remove_staging(wrapper);
         } catch (const std::exception &cleanup) {
             throw std::runtime_error(error + "; private cleanup failed: " + cleanup.what());
         }
@@ -113,8 +115,8 @@ void staged(const Node &dest, const std::string &name, Function fn) {
     }
     try {
         IO::sync(wrapper);
+        IO::remove_staging(wrapper);
         wrapper.state.reset();
-        IO::remove(dest, scratch, Kind::directory);
         IO::sync(dest);
     } catch (const std::exception &ex) {
         throw std::runtime_error(

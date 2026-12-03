@@ -28,7 +28,7 @@ struct NativeState {
 };
 
 struct PosixPlatform {
-    static void check_private_parent(const Node &);
+    static void check_private_parent(const Node &, bool staging);
     static int open_link(const Node &, const std::string &);
     static int open_regular(const Node &, const std::string &, const struct stat &);
     static void extras(const Node &, const struct stat &, Inventory &);

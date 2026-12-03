@@ -107,7 +107,6 @@ std::wstring wide(std::string_view s, bool wtf) {
 
 struct PrivateAccess {
     Local descriptor;
-    SECURITY_ATTRIBUTES attrs{};
 
     PrivateAccess() {
         HANDLE raw{};
@@ -132,7 +131,6 @@ struct PrivateAccess {
                                                                   &descriptor.value, nullptr)) {
             winfail("build private security descriptor");
         }
-        attrs = {sizeof(attrs), descriptor.value, FALSE};
     }
 };
 
@@ -148,8 +146,8 @@ struct NativeState {
 };
 
 namespace {
-Node opened(const fs::path &path, std::shared_ptr<NativeState> parent, bool write = false,
-            bool create = false) {
+Node opened(const fs::path &path, std::shared_ptr<NativeState> parent, DWORD access = GENERIC_READ,
+            bool create = false, ULONG options = FILE_OPEN_REPARSE_POINT) {
     auto s = std::make_shared<NativeState>();
     s->path = path;
     s->parent = std::move(parent);
@@ -157,7 +155,6 @@ Node opened(const fs::path &path, std::shared_ptr<NativeState> parent, bool writ
     if (create) {
         protection.emplace();
     }
-    DWORD access = GENERIC_READ | (write ? GENERIC_WRITE : 0);
     if (s->parent) {
         auto leaf = path.filename().native();
         require(leaf.size() <= 32767, "native name too long");
@@ -175,8 +172,7 @@ Node opened(const fs::path &path, std::shared_ptr<NativeState> parent, bool writ
         const auto status = NtCreateFile(
             &file, access | SYNCHRONIZE, &object, &result, nullptr, FILE_ATTRIBUTE_NORMAL,
             FILE_SHARE_READ | FILE_SHARE_WRITE, create ? FILE_CREATE : FILE_OPEN,
-            FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT | FILE_OPEN_REPARSE_POINT,
-            nullptr, 0);
+            FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT | options, nullptr, 0);
         if (status < 0) {
             winfail("open relative filesystem object", RtlNtStatusToDosError(status));
         }
@@ -204,6 +200,16 @@ Node opened(const fs::path &path, std::shared_ptr<NativeState> parent, bool writ
                     sizeof(id.VolumeSerialNumber));
     key.append(reinterpret_cast<const char *>(id.FileId.Identifier), sizeof(id.FileId.Identifier));
     return {s, kind, key};
+}
+
+Node create_directory(const Node &dir, const fs::path &leaf, DWORD access) {
+    DWORD flags{};
+    if (!GetVolumeInformationByHandleW(dir.state->handle.value, nullptr, 0, nullptr, nullptr,
+                                       &flags, nullptr, 0)) {
+        winfail("inspect staging volume permissions");
+    }
+    require((flags & FILE_PERSISTENT_ACLS) != 0, "destination cannot enforce private staging ACLs");
+    return opened(dir.state->path / leaf, dir.state, access, true, FILE_DIRECTORY_FILE);
 }
 
 std::uint64_t filetime(LARGE_INTEGER t) {
@@ -330,7 +336,8 @@ Node Native::child(const Node &p, const std::string &n) {
 }
 
 Node Native::lock_writer(const Node &dir, const std::string &name) {
-    auto lease = opened(dir.state->path / decode(name, platform()), dir.state, true);
+    auto lease =
+        opened(dir.state->path / decode(name, platform()), dir.state, GENERIC_READ | GENERIC_WRITE);
     require(lease.kind == Kind::regular && !multiple_links(lease), "unsafe Gyldan writer lock");
     OVERLAPPED range{};
     if (!LockFileEx(lease.state->handle.value, LOCKFILE_FAIL_IMMEDIATELY | LOCKFILE_EXCLUSIVE_LOCK,
@@ -525,29 +532,19 @@ Node Native::stream(const Node &n, const std::string &s, bool create) {
     }
     validate_name(s, platform(), true);
     auto path = fs::path(n.state->path.native() + L":" + wide(s, true));
-    auto stream = opened(path, n.state->parent, create, create);
+    auto stream =
+        opened(path, n.state->parent, GENERIC_READ | (create ? GENERIC_WRITE : 0), create);
     require(stream.identity == n.identity, "named stream owner changed");
     return stream;
 }
 
 Node Native::create(const Node &dir, const std::string &name, Kind kind) {
     validate_name(name, platform(), false);
-    auto path = dir.state->path / decode(name, platform());
+    auto leaf = decode(name, platform());
     if (kind == Kind::directory) {
-        DWORD flags{};
-        if (!GetVolumeInformationByHandleW(dir.state->handle.value, nullptr, 0, nullptr, nullptr,
-                                           &flags, nullptr, 0)) {
-            winfail("inspect staging volume permissions");
-        }
-        require((flags & FILE_PERSISTENT_ACLS) != 0,
-                "destination cannot enforce private staging ACLs");
-        PrivateAccess security;
-        if (!CreateDirectoryW(path.c_str(), &security.attrs)) {
-            winfail("create private directory");
-        }
-        return opened(path, dir.state);
+        return create_directory(dir, leaf, GENERIC_READ);
     }
-    auto f = opened(path, dir.state, true, true);
+    auto f = opened(dir.state->path / leaf, dir.state, GENERIC_READ | GENERIC_WRITE, true);
     DWORD bytes{};
     if (!DeviceIoControl(f.state->handle.value, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &bytes,
                          nullptr)) {
@@ -557,6 +554,11 @@ Node Native::create(const Node &dir, const std::string &name, Kind kind) {
         }
     }
     return f;
+}
+
+Node Native::create_staging(const Node &dir, const std::string &name) {
+    validate_name(name, platform(), false);
+    return create_directory(dir, decode(name, platform()), GENERIC_READ | DELETE);
 }
 
 void Native::symlink(const Node &dir, const std::string &n, const std::string &target,
@@ -584,14 +586,24 @@ void Native::publish(const Node &dir, const std::string &temp, const Node &dest,
     }
 }
 
-void Native::remove(const Node &dir, const std::string &n, Kind kind) {
-    auto path = dir.state->path / decode(n, platform());
-    auto attr = GetFileAttributesW(path.c_str());
-    bool isdir = kind == Kind::directory ||
-                 (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY));
-    if (!(isdir ? RemoveDirectoryW(path.c_str()) : DeleteFileW(path.c_str()))) {
-        winfail("remove staging entry");
+namespace {
+void mark_for_delete(const Node &node) {
+    FILE_DISPOSITION_INFO disposition{TRUE};
+    if (!SetFileInformationByHandle(node.state->handle.value, FileDispositionInfo, &disposition,
+                                    sizeof(disposition))) {
+        winfail("remove private staging entry");
     }
+}
+} // namespace
+
+void Native::remove(const Node &dir, const std::string &n, Kind) {
+    auto entry =
+        opened(dir.state->path / decode(n, platform()), dir.state, DELETE | FILE_READ_ATTRIBUTES);
+    mark_for_delete(entry);
+}
+
+void Native::remove_staging(const Node &stage) {
+    mark_for_delete(stage);
 }
 
 void Native::sync(const Node &n) {

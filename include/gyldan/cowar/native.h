@@ -32,6 +32,7 @@ struct Native {
     static std::vector<std::string> replay(const Node &node, const Fields &fields, Platform source,
                                            Fidelity policy);
     static Node create(const Node &dir, const std::string &name, Kind kind);
+    static Node create_staging(const Node &dir, const std::string &name);
     static Node stream(const Node &file, const std::string &name, bool create);
     static void symlink(const Node &dir, const std::string &name, const std::string &target,
                         bool directory_hint);
@@ -39,6 +40,7 @@ struct Native {
     static void publish(const Node &dir, const std::string &temp, const Node &dest,
                         const std::string &name);
     static void remove(const Node &dir, const std::string &name, Kind kind);
+    static void remove_staging(const Node &stage);
     static void sync(const Node &node);
     static bool multiple_links(const Node &file);
     static ByteCount length(const Node &file);
