@@ -1,5 +1,6 @@
 #pragma once
 #include "gyldan/cowar/restore.h"
+#include "page_size.h"
 #include <charconv>
 #include <iostream>
 
@@ -15,10 +16,11 @@ struct Command {
 };
 
 inline void usage(std::ostream &out) {
-    out << "cowar -c [-v] -f ARCHIVE [-C DIR] [--page-size 4K|64K] [--exclude PATTERN] [--apfs-seed] [TREE]\n"
+    out << "cowar -c [-v] -f ARCHIVE [-C DIR] [--page-size SIZE] [--exclude PATTERN] [--apfs-seed] [TREE]\n"
            "cowar -t[v] -f ARCHIVE\ncowar --verify -f ARCHIVE\n"
            "cowar -x[v] -f ARCHIVE [-C PARENT] NEW-DIRECTORY\n"
            "Create captures one tree (default .). Extract installs a new directory without overwriting.\n"
+           "Creation sizes pages automatically. Override with a power of two from 4K to 1024K.\n"
            "Options: --create --list --extract --file --directory --verbose --exact --allow-native-streams\n"
            "Extraction: --max-output-bytes N bounds total stream lengths including holes.\n"
            "Creation: --apfs-seed tries an eligible dense same-volume seed, with ordinary fallback.\n"
@@ -197,13 +199,11 @@ template <class IO, class Traits = StandardTraits> int run(const Command &cmd) {
             {
                 auto output = IO::create(wrapper, "result", Kind::regular);
                 auto spool = IO::create(wrapper, "tails", Kind::regular);
-                auto alignment = IO::alignment(output);
-                auto automatic =
-                    std::has_single_bit(NumberAccess::raw(alignment)) && alignment <= max_page
-                        ? std::max(min_page, alignment)
-                        : min_page;
-                Writer<IO, Traits> writer(std::move(output), spool,
-                                          cmd.options.page.value_or(automatic), stats, cmd.options,
+                const auto page = creation_page<IO>(root, cmd.options, IO::alignment(output));
+                if (cmd.verbose) {
+                    std::cerr << "page=" << NumberAccess::raw(page) << "\n";
+                }
+                Writer<IO, Traits> writer(std::move(output), spool, page, stats, cmd.options,
                                           wrapper);
                 auto m = writer.run(root);
                 loss = std::move(m.losses);

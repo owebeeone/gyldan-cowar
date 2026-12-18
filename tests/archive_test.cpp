@@ -16,6 +16,71 @@ struct Temp {
     }
 };
 
+TEST(PageSizing, CountsPartialPagesSeparatelyAndCapsSparseEstimates) {
+    c::PageBudget budget(c::min_page);
+    const auto limit = c::max_records * c::NumberAccess::raw(c::min_page);
+    budget.account(c::ByteCount::bytes(limit - 1));
+    EXPECT_EQ(c::min_page, budget.page());
+    budget.account(c::ByteCount::bytes(1));
+    EXPECT_EQ(c::ByteCount::kibibytes(8), budget.page());
+    budget.account(c::max_logical);
+    EXPECT_EQ(c::max_page, budget.page());
+}
+
+TEST(PageSizing, RespectsOutputAlignmentAndIgnoresInvalidHints) {
+    auto aligned = c::ByteCount::kibibytes(64);
+    EXPECT_EQ(aligned, c::PageBudget(aligned).page());
+    EXPECT_EQ(c::min_page, c::PageBudget(c::ByteCount::bytes(5000)).page());
+    EXPECT_EQ(c::min_page, c::PageBudget(c::max_page + c::max_page).page());
+}
+
+struct SizingTree {
+    static std::vector<std::string> names(const c::Node &dir) {
+        if (dir.identity == "root") {
+            return {"nested", "ignored"};
+        }
+        return {"file", "alias"};
+    }
+
+    static c::Node child(const c::Node &, const std::string &name) {
+        if (name == "nested") {
+            return {{}, c::Kind::directory, name};
+        }
+        return {{}, c::Kind::regular, name == "alias" ? "file" : name};
+    }
+
+    static c::Inventory inventory(const c::Node &) {
+        c::Inventory info;
+        info.streams.push_back("extra");
+        return info;
+    }
+
+    static c::Node stream(const c::Node &, const std::string &name, bool) {
+        return {{}, c::Kind::regular, name};
+    }
+
+    static c::ByteCount length(const c::Node &file) {
+        if (file.identity == "ignored") {
+            return c::ByteCount::mebibytes(22 * 1024);
+        }
+        return c::ByteCount::mebibytes(file.identity == "extra" ? 1024 : 3072);
+    }
+};
+
+TEST(PageSizing, HonorsTreeSelectionNamedStreamsHardLinksAndOverride) {
+    c::Node root{{}, c::Kind::directory, "root"};
+    c::Options options;
+    auto choose = [&] { return c::creation_page<SizingTree>(root, options, c::min_page); };
+    EXPECT_EQ(c::ByteCount::kibibytes(32), choose());
+    options.excludes.push_back("ignored");
+    EXPECT_EQ(c::ByteCount::kibibytes(8), choose());
+    options.omit_streams = true;
+    EXPECT_EQ(c::min_page, choose());
+    options.excludes.clear();
+    options.page = c::min_page;
+    EXPECT_EQ(c::min_page, choose());
+}
+
 struct Collide : c::StandardTraits {
     static c::Digest bucket(c::ByteView) {
         return {};
